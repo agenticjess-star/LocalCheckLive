@@ -1,5 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
@@ -17,17 +17,13 @@ import { AddCourtModal } from "@/components/AddCourtModal";
 import { CourtBottomSheet } from "@/components/CourtBottomSheet";
 import { CourtListItem } from "@/components/CourtListItem";
 import { Colors, Radius } from "@/constants/colors";
-import { Court, CourtSport, CourtStatus, getSportColor } from "@/constants/data";
+import { Court, getSportColor } from "@/constants/data";
 import { Typography } from "@/constants/typography";
 import { useApp } from "@/context/AppContext";
 import { LivePulse } from "./LivePulse";
 
 const MAPBOX_TOKEN = process.env.EXPO_PUBLIC_MAPBOX_TOKEN ?? "";
 const HAS_TOKEN = MAPBOX_TOKEN && MAPBOX_TOKEN !== "YOUR_MAPBOX_TOKEN_HERE";
-
-const API_BASE = process.env.EXPO_PUBLIC_DOMAIN
-  ? `https://${process.env.EXPO_PUBLIC_DOMAIN}/api`
-  : `http://localhost:3001/api`;
 
 // ─── Zoom helpers ──────────────────────────────────────────────────────────────
 
@@ -59,30 +55,6 @@ type MapItem = Court | ClusterItem;
 
 function isCluster(item: MapItem): item is ClusterItem {
   return (item as ClusterItem).type === "cluster";
-}
-
-// ─── Map API court mapper ─────────────────────────────────────────────────────
-
-function mapApiCourt(row: Record<string, unknown>): Court {
-  return {
-    id: String(row.id),
-    name: String(row.name),
-    sport: (row.sport as CourtSport) ?? "BASKETBALL",
-    neighborhood: String(row.city ?? ""),
-    city: String(row.city ?? ""),
-    address: String(row.address ?? ""),
-    latitude: Number(row.latitude),
-    longitude: Number(row.longitude),
-    activeCount: Number(row.activeCount ?? row.active_count ?? 0),
-    maxCapacity: Number(row.maxCapacity ?? row.max_capacity ?? 10),
-    rating: Number(row.rating ?? 0),
-    ratingCount: Number(row.ratingCount ?? row.rating_count ?? 0),
-    surface: String(row.surface ?? "ASPHALT"),
-    lights: Boolean(row.lights ?? false),
-    covered: Boolean(row.covered ?? false),
-    status: (row.status as CourtStatus) ?? "confirmed",
-    localCount: Number(row.localCount ?? row.local_count ?? 0),
-  };
 }
 
 // ─── Clustering algorithm ─────────────────────────────────────────────────────
@@ -211,7 +183,7 @@ const INITIAL_REGION: Region = {
 };
 
 export function MapScreen() {
-  const { courts: localCourts, checkedInCourtId, localCourtId } = useApp();
+  const { courts: allCourts, checkedInCourtId, localCourtId } = useApp();
   const { top } = useSafeAreaInsets();
 
   const [selectedCourt, setSelectedCourt] = useState<Court | null>(null);
@@ -220,14 +192,10 @@ export function MapScreen() {
 
   const [region, setRegion] = useState<Region>(INITIAL_REGION);
   const [zoom, setZoom] = useState(4);
-  const [apiCourts, setApiCourts] = useState<Court[]>([]);
-  const [loading, setLoading] = useState(false);
   const [mapTilesReady, setMapTilesReady] = useState(false);
   const tileReadyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mapOverlayOpacity = useRef(new Animated.Value(1)).current;
 
-  const fetchAbort = useRef<AbortController | null>(null);
-  const fetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mapRef = useRef<MapView>(null);
 
   const handleMapReady = useCallback(() => {
@@ -242,14 +210,6 @@ export function MapScreen() {
     }, 600);
   }, [mapOverlayOpacity]);
 
-  // Merge local + API courts (local takes precedence by id)
-  const allCourts = React.useMemo(() => {
-    const merged = new Map<string, Court>();
-    apiCourts.forEach((c) => merged.set(c.id, c));
-    localCourts.forEach((c) => merged.set(c.id, c)); // local overrides API
-    return Array.from(merged.values());
-  }, [apiCourts, localCourts]);
-
   const mapItems = React.useMemo(
     () => clusterCourts(allCourts, zoom, localCourtId),
     [allCourts, zoom, localCourtId]
@@ -257,59 +217,11 @@ export function MapScreen() {
 
   const activeCourts = allCourts.filter((c) => c.activeCount > 0);
 
-  // Fetch courts from API based on current region + zoom
-  const fetchCourts = useCallback(
-    (r: Region, z: number) => {
-      if (fetchTimer.current) clearTimeout(fetchTimer.current);
-      fetchTimer.current = setTimeout(async () => {
-        if (fetchAbort.current) fetchAbort.current.abort();
-        const ctrl = new AbortController();
-        fetchAbort.current = ctrl;
-
-        const latPad = r.latitudeDelta * 0.1;
-        const lngPad = r.longitudeDelta * 0.1;
-        const params = new URLSearchParams({
-          minLat: String(r.latitude - r.latitudeDelta / 2 - latPad),
-          maxLat: String(r.latitude + r.latitudeDelta / 2 + latPad),
-          minLng: String(r.longitude - r.longitudeDelta / 2 - lngPad),
-          maxLng: String(r.longitude + r.longitudeDelta / 2 + lngPad),
-          zoom: String(z),
-          ...(localCourtId ? { localCourtId } : {}),
-        });
-
-        setLoading(true);
-        try {
-          const res = await fetch(`${API_BASE}/courts?${params}`, { signal: ctrl.signal });
-          if (!res.ok) throw new Error(`API ${res.status}`);
-          const data = await res.json();
-          const courts = (data.courts ?? []).map(mapApiCourt);
-          setApiCourts(courts);
-        } catch (err: unknown) {
-          if ((err as Error).name !== "AbortError") {
-            console.warn("Courts fetch error:", err);
-          }
-        } finally {
-          setLoading(false);
-        }
-      }, 400);
-    },
-    [localCourtId]
-  );
-
-  // Initial fetch on mount
-  useEffect(() => {
-    fetchCourts(INITIAL_REGION, 4);
+  const onRegionChangeComplete = useCallback((r: Region) => {
+    const z = regionToZoom(r);
+    setRegion(r);
+    setZoom(z);
   }, []);
-
-  const onRegionChangeComplete = useCallback(
-    (r: Region) => {
-      const z = regionToZoom(r);
-      setRegion(r);
-      setZoom(z);
-      fetchCourts(r, z);
-    },
-    [fetchCourts]
-  );
 
   const handleClusterPress = useCallback((cluster: ClusterItem) => {
     // Zoom into the cluster
@@ -416,13 +328,6 @@ export function MapScreen() {
               <Text style={styles.mapLoadingText}>LOADING MAP</Text>
             </View>
           </Animated.View>
-
-          {/* Loading indicator for court data fetches */}
-          {loading && (
-            <View style={[styles.loadingBadge, { top: top + 70 }]}>
-              <ActivityIndicator size="small" color={Colors.accent} />
-            </View>
-          )}
 
           {/* FAB — positioned above the safe bottom area, clear of native controls */}
           <Pressable

@@ -1,7 +1,8 @@
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -14,29 +15,54 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { Colors } from "@/constants/colors";
-import { getTierColor, Player, SAMPLE_PLAYERS } from "@/constants/data";
+import { getEloTier, getTierColor } from "@/constants/data";
 import { Typography } from "@/constants/typography";
 import { useApp } from "@/context/AppContext";
+import {
+  searchProfiles,
+  type FriendProfile,
+  type ProfileSearchResult,
+} from "@/services/friendService";
+
+function avatarInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "??";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
+}
 
 export default function FriendsScreen() {
   const router = useRouter();
-  const { friendIds, isFriend, addFriend, removeFriend, getFriendsList } = useApp();
+  const { currentUser, friends, isFriend, addFriend, removeFriend } = useApp();
   const { top, bottom } = useSafeAreaInsets();
   const topPad = Platform.OS === "web" ? 67 : top;
 
   const [search, setSearch] = useState("");
   const [activeTab, setActiveTab] = useState<"FRIENDS" | "DISCOVER">("FRIENDS");
+  const [discoverResults, setDiscoverResults] = useState<ProfileSearchResult[]>([]);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
 
-  const friends = getFriendsList();
-  const allPlayers = SAMPLE_PLAYERS.filter((p) => p.id !== "p1"); // exclude current user
+  const acceptedFriends = friends.filter((f) => f.status === "accepted");
+  const filteredFriends = acceptedFriends.filter((p) =>
+    p.displayName.toLowerCase().includes(search.toLowerCase())
+  );
 
-  const filtered = activeTab === "FRIENDS"
-    ? friends.filter((p) => p.name.toLowerCase().includes(search.toLowerCase()))
-    : allPlayers.filter((p) => {
-        const match = p.name.toLowerCase().includes(search.toLowerCase());
-        const notAlreadyFriend = !isFriend(p.id);
-        return match && notAlreadyFriend;
-      });
+  useEffect(() => {
+    if (activeTab !== "DISCOVER" || !currentUser.id || currentUser.id === "guest") return;
+    let cancelled = false;
+    setDiscoverLoading(true);
+    const timer = setTimeout(async () => {
+      const results = await searchProfiles(search, currentUser.id);
+      if (!cancelled) {
+        setDiscoverResults(results.filter((p) => !isFriend(p.id)));
+        setDiscoverLoading(false);
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeTab, search, currentUser.id, isFriend]);
 
   return (
     <View style={styles.container}>
@@ -58,9 +84,9 @@ export default function FriendsScreen() {
             <Text style={[styles.tabBtnText, activeTab === t && styles.tabBtnTextActive]}>
               {t}
             </Text>
-            {t === "FRIENDS" && friends.length > 0 && (
+            {t === "FRIENDS" && acceptedFriends.length > 0 && (
               <View style={styles.tabBadge}>
-                <Text style={styles.tabBadgeText}>{friends.length}</Text>
+                <Text style={styles.tabBadgeText}>{acceptedFriends.length}</Text>
               </View>
             )}
           </Pressable>
@@ -88,7 +114,7 @@ export default function FriendsScreen() {
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ paddingBottom: Platform.OS === "web" ? 84 : bottom + 100 }}
       >
-        {activeTab === "FRIENDS" && friends.length === 0 && (
+        {activeTab === "FRIENDS" && filteredFriends.length === 0 && (
           <View style={styles.emptyState}>
             <Ionicons name="people" size={32} color={Colors.mutedDark} />
             <Text style={styles.emptyTitle}>NO FRIENDS YET</Text>
@@ -98,57 +124,76 @@ export default function FriendsScreen() {
           </View>
         )}
 
-        {activeTab === "DISCOVER" && filtered.length === 0 && search.length > 0 && (
+        {activeTab === "DISCOVER" && discoverLoading && (
+          <View style={styles.emptyState}>
+            <ActivityIndicator color={Colors.accent} />
+          </View>
+        )}
+
+        {activeTab === "DISCOVER" && !discoverLoading && discoverResults.length === 0 && (
           <View style={styles.emptyState}>
             <Text style={styles.emptyTitle}>NO PLAYERS FOUND</Text>
             <Text style={styles.emptySub}>Try a different name</Text>
           </View>
         )}
 
-        {filtered.map((player) => (
-          <FriendRow
-            key={player.id}
-            player={player}
-            isFriend={isFriend(player.id)}
-            onPress={() => router.push(`/player/${player.id}`)}
-            onToggleFriend={() =>
-              isFriend(player.id) ? removeFriend(player.id) : addFriend(player.id)
-            }
-          />
-        ))}
+        {activeTab === "FRIENDS" &&
+          filteredFriends.map((player) => (
+            <FriendRow
+              key={player.id}
+              displayName={player.displayName}
+              eloRating={player.eloRating}
+              isFriendStatus
+              onPress={() => router.push(`/player/${player.id}`)}
+              onToggleFriend={() => removeFriend(player.friendshipId)}
+            />
+          ))}
+
+        {activeTab === "DISCOVER" &&
+          !discoverLoading &&
+          discoverResults.map((player) => (
+            <FriendRow
+              key={player.id}
+              displayName={player.displayName}
+              eloRating={player.eloRating}
+              isFriendStatus={false}
+              onPress={() => router.push(`/player/${player.id}`)}
+              onToggleFriend={() => addFriend(player.id)}
+            />
+          ))}
       </ScrollView>
     </View>
   );
 }
 
 function FriendRow({
-  player,
-  isFriend: friendStatus,
+  displayName,
+  eloRating,
+  isFriendStatus,
   onPress,
   onToggleFriend,
 }: {
-  player: Player;
-  isFriend: boolean;
+  displayName: string;
+  eloRating: number;
+  isFriendStatus: boolean;
   onPress: () => void;
   onToggleFriend: () => void;
 }) {
-  const tierColor = getTierColor(player.tier);
+  const tier = getEloTier(eloRating);
+  const tierColor = getTierColor(tier);
 
   return (
     <Pressable style={styles.row} onPress={onPress}>
-      <PlayerAvatar initials={player.avatar} size={44} />
+      <PlayerAvatar initials={avatarInitials(displayName)} size={44} />
       <View style={styles.rowInfo}>
-        <Text style={styles.rowName}>{player.name.toUpperCase()}</Text>
+        <Text style={styles.rowName}>{displayName.toUpperCase()}</Text>
         <View style={styles.rowBadges}>
-          <Text style={[styles.rowTier, { color: tierColor }]}>{player.tier}</Text>
-          <Text style={styles.rowElo}>{player.elo} ELO</Text>
-          <Text style={styles.rowWL}>
-            {player.wins}W · {player.losses}L
-          </Text>
+          <Text style={[styles.rowTier, { color: tierColor }]}>{tier}</Text>
+          <Text style={styles.rowElo}>{eloRating} ELO</Text>
         </View>
       </View>
       <Pressable
-        style={[styles.rowAction, friendStatus && styles.rowActionRemove]}
+        style={[styles.rowAction, isFriendStatus && styles.rowActionRemove]}
         onPress={(e) => {
           e.stopPropagation();
           onToggleFriend();
@@ -156,9 +201,9 @@ function FriendRow({
         hitSlop={10}
       >
         <Ionicons
-          name={friendStatus ? "remove" : "add"}
+          name={isFriendStatus ? "remove" : "add"}
           size={16}
-          color={friendStatus ? Colors.loss : Colors.win}
+          color={isFriendStatus ? Colors.loss : Colors.win}
         />
       </Pressable>
     </Pressable>
@@ -265,11 +310,6 @@ const styles = StyleSheet.create({
     textTransform: "uppercase" as const,
   },
   rowElo: {
-    fontFamily: Typography.body,
-    fontSize: 10,
-    color: Colors.muted,
-  },
-  rowWL: {
     fontFamily: Typography.body,
     fontSize: 10,
     color: Colors.muted,

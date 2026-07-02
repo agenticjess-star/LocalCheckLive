@@ -10,21 +10,55 @@ import React, {
 import {
   Court,
   CourtSport,
-  CourtStatus,
   FeedItem,
   GameRun,
   MatchResult,
   Player,
   SAMPLE_COURTS,
   SAMPLE_FEED,
-  SAMPLE_MATCHES,
-  SAMPLE_PLAYERS,
   SAMPLE_RUNS,
   getEloTier,
 } from "@/constants/data";
-import { fetchCourtsFromSupabase } from "@/services/courtService";
+import { useAuth } from "@/context/AuthContext";
+import {
+  checkInToCourt,
+  checkOutOfCourt,
+  fetchActiveCheckInForUser,
+  fetchCheckInCountForUser,
+  fetchOpenCheckInCountsForCourts,
+} from "@/services/checkInService";
+import { fetchCourtsFromSupabase, insertCourtToSupabase } from "@/services/courtService";
+import {
+  fetchFriendships,
+  removeFriendship,
+  sendFriendRequest,
+  type FriendProfile,
+} from "@/services/friendService";
+import { fetchIsLocalPlus, updateLocalCourt } from "@/services/profileService";
 
 export type Visibility = "public" | "friends" | "private";
+
+const GUEST_PLAYER: Player = {
+  id: "guest",
+  name: "Guest",
+  elo: 1200,
+  tier: getEloTier(1200),
+  avatar: "GU",
+  wins: 0,
+  losses: 0,
+  checkIns: 0,
+  memberSince: new Date().toISOString(),
+  visibility: "public",
+  isLocalPlus: false,
+  friendIds: [],
+};
+
+function avatarInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "??";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
+}
 
 interface AppContextValue {
   currentUser: Player;
@@ -37,9 +71,10 @@ interface AppContextValue {
   matches: MatchResult[];
   isLocalPlus: boolean;
   visibility: Visibility;
-  friendIds: string[];
+  friends: FriendProfile[];
   preferredSport: CourtSport | null;
   preferredCourtId: string | null;
+  isSignedIn: boolean;
   checkIn: (courtId: string) => Promise<void>;
   checkOut: () => Promise<void>;
   visitCourt: (courtId: string) => Promise<void>;
@@ -49,81 +84,69 @@ interface AppContextValue {
   recordResult: (runId: string, winner: "A" | "B") => void;
   recordWin: (runId: string, eloDelta: number) => void;
   recordLoss: (runId: string, eloDelta: number) => void;
-  addCourt: (court: Court) => Promise<void>;
+  addCourt: (court: Partial<Court> & { name: string; sport: CourtSport; latitude: number; longitude: number; verificationPhoto?: string }) => Promise<Court | null>;
   setLocalCourt: (courtId: string) => Promise<void>;
   setVisibility: (v: Visibility) => Promise<void>;
-  setIsLocalPlus: (v: boolean) => Promise<void>;
   setPreferredSport: (sport: CourtSport | null) => Promise<void>;
   setPreferredCourtId: (courtId: string | null) => Promise<void>;
   addFriend: (playerId: string) => Promise<void>;
-  removeFriend: (playerId: string) => Promise<void>;
+  removeFriend: (friendshipId: string) => Promise<void>;
   isFriend: (playerId: string) => boolean;
-  getFriendsList: () => Player[];
+  refreshFriends: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
 
 const STORAGE_KEYS = {
-  currentUser: "localcheck:currentUser",
-  checkedInCourtId: "localcheck:checkedInCourtId",
   lastVisitedCourtId: "localcheck:lastVisitedCourtId",
-  localCourtId: "localcheck:localCourtId",
   feed: "localcheck:feed",
   matches: "localcheck:matches",
   courts: "localcheck:courts",
   visibility: "localcheck:visibility",
-  isLocalPlus: "localcheck:isLocalPlus",
-  friendIds: "localcheck:friendIds",
   preferredSport: "localcheck:preferredSport",
   preferredCourtId: "localcheck:preferredCourtId",
 };
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [currentUser, setCurrentUser] = useState<Player>(SAMPLE_PLAYERS[0]);
+  const { user, profile } = useAuth();
+
+  const [currentUser, setCurrentUser] = useState<Player>(GUEST_PLAYER);
   const [courts, setCourts] = useState<Court[]>(SAMPLE_COURTS);
+  const [usingLiveCourts, setUsingLiveCourts] = useState(false);
   const [checkedInCourtId, setCheckedInCourtId] = useState<string | null>(null);
   const [lastVisitedCourtId, setLastVisitedCourtId] = useState<string | null>(null);
-  const [localCourtId, setLocalCourtId] = useState<string | null>(null);
   const [runs, setRuns] = useState<GameRun[]>(SAMPLE_RUNS);
   const [feed, setFeed] = useState<FeedItem[]>(SAMPLE_FEED);
-  const [matches, setMatches] = useState<MatchResult[]>(SAMPLE_MATCHES);
-  const [isLocalPlus, setIsLocalPlusState] = useState<boolean>(false);
+  const [matches, setMatches] = useState<MatchResult[]>([]);
+  const [isLocalPlus, setIsLocalPlus] = useState<boolean>(false);
   const [visibility, setVisibilityState] = useState<Visibility>("public");
-  const [friendIds, setFriendIds] = useState<string[]>([]);
+  const [friends, setFriends] = useState<FriendProfile[]>([]);
   const [preferredSport, setPreferredSportState] = useState<CourtSport | null>(null);
   const [preferredCourtId, setPreferredCourtIdState] = useState<string | null>(null);
 
+  const localCourtId = profile?.local_court_id ?? null;
+  const isSignedIn = !!user && !!profile;
+
+  // Load courts (Supabase first, sample fallback), plus local UI prefs.
   useEffect(() => {
     (async () => {
       try {
-        const [userRaw, courtIdRaw, lastVisitedRaw, feedRaw, matchesRaw, localCourtRaw, courtsRaw, visibilityRaw, isLocalPlusRaw, friendIdsRaw, preferredSportRaw, preferredCourtIdRaw] = await Promise.all([
-          AsyncStorage.getItem(STORAGE_KEYS.currentUser),
-          AsyncStorage.getItem(STORAGE_KEYS.checkedInCourtId),
-          AsyncStorage.getItem(STORAGE_KEYS.lastVisitedCourtId),
-          AsyncStorage.getItem(STORAGE_KEYS.feed),
-          AsyncStorage.getItem(STORAGE_KEYS.matches),
-          AsyncStorage.getItem(STORAGE_KEYS.localCourtId),
-          AsyncStorage.getItem(STORAGE_KEYS.courts),
-          AsyncStorage.getItem(STORAGE_KEYS.visibility),
-          AsyncStorage.getItem(STORAGE_KEYS.isLocalPlus),
-          AsyncStorage.getItem(STORAGE_KEYS.friendIds),
-          AsyncStorage.getItem(STORAGE_KEYS.preferredSport),
-          AsyncStorage.getItem(STORAGE_KEYS.preferredCourtId),
-        ]);
-        if (userRaw) {
-          const parsed = JSON.parse(userRaw);
-          setCurrentUser(parsed);
-        }
-        if (courtIdRaw) setCheckedInCourtId(courtIdRaw);
+        const [lastVisitedRaw, feedRaw, courtsRaw, visibilityRaw, preferredSportRaw, preferredCourtIdRaw] =
+          await Promise.all([
+            AsyncStorage.getItem(STORAGE_KEYS.lastVisitedCourtId),
+            AsyncStorage.getItem(STORAGE_KEYS.feed),
+            AsyncStorage.getItem(STORAGE_KEYS.courts),
+            AsyncStorage.getItem(STORAGE_KEYS.visibility),
+            AsyncStorage.getItem(STORAGE_KEYS.preferredSport),
+            AsyncStorage.getItem(STORAGE_KEYS.preferredCourtId),
+          ]);
         if (lastVisitedRaw) setLastVisitedCourtId(lastVisitedRaw);
         if (feedRaw) setFeed(JSON.parse(feedRaw));
-        if (matchesRaw) setMatches(JSON.parse(matchesRaw));
-        if (localCourtRaw) setLocalCourtId(localCourtRaw);
 
-        // Try loading courts from Supabase; merge user-added courts on top
         const remoteCourts = await fetchCourtsFromSupabase();
         const baseCourts = remoteCourts ?? SAMPLE_COURTS;
-        if (courtsRaw) {
+        setUsingLiveCourts(!!remoteCourts);
+        if (courtsRaw && !remoteCourts) {
           const saved: Court[] = JSON.parse(courtsRaw);
           const baseIds = new Set(baseCourts.map((c) => c.id));
           const userAdded = saved.filter((c) => !baseIds.has(c.id));
@@ -133,50 +156,97 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (visibilityRaw) setVisibilityState(visibilityRaw as Visibility);
-        if (isLocalPlusRaw === "true") setIsLocalPlusState(true);
-        if (friendIdsRaw) {
-          const parsed = JSON.parse(friendIdsRaw);
-          setFriendIds(Array.isArray(parsed) ? parsed : []);
-        } else {
-          // Default friends from sample data (Marcus J.)
-          const defaultFriends = SAMPLE_PLAYERS[0].friendIds ?? [];
-          setFriendIds(defaultFriends);
-        }
-        if (preferredSportRaw) {
-          setPreferredSportState(preferredSportRaw as CourtSport);
-        }
-        if (preferredCourtIdRaw) {
-          setPreferredCourtIdState(preferredCourtIdRaw);
-        }
+        if (preferredSportRaw) setPreferredSportState(preferredSportRaw as CourtSport);
+        if (preferredCourtIdRaw) setPreferredCourtIdState(preferredCourtIdRaw);
       } catch {}
     })();
   }, []);
 
+  // Whenever we get a live courts list, refresh active check-in counts.
+  useEffect(() => {
+    if (!usingLiveCourts || courts.length === 0) return;
+    (async () => {
+      const ids = courts.map((c) => c.id);
+      const counts = await fetchOpenCheckInCountsForCourts(ids);
+      if (Object.keys(counts).length === 0) return;
+      setCourts((prev) => prev.map((c) => ({ ...c, activeCount: counts[c.id] ?? 0 })));
+    })();
+    // Only re-run when the set of court ids meaningfully changes (initial load).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [usingLiveCourts, courts.length]);
+
+  // Sync currentUser from the authenticated Supabase profile (real data).
+  useEffect(() => {
+    if (!user || !profile) {
+      setCurrentUser(GUEST_PLAYER);
+      setCheckedInCourtId(null);
+      setFriends([]);
+      setIsLocalPlus(false);
+      return;
+    }
+
+    (async () => {
+      const [checkInCount, activeCourtId, localPlus] = await Promise.all([
+        fetchCheckInCountForUser(profile.id),
+        fetchActiveCheckInForUser(profile.id),
+        fetchIsLocalPlus(profile.id),
+      ]);
+      setCheckedInCourtId(activeCourtId);
+      setIsLocalPlus(localPlus);
+      setCurrentUser({
+        id: profile.id,
+        name: profile.display_name,
+        elo: profile.elo_rating,
+        tier: getEloTier(profile.elo_rating),
+        avatar: avatarInitials(profile.display_name),
+        wins: profile.wins,
+        losses: profile.losses,
+        checkIns: checkInCount,
+        courtId: profile.local_court_id ?? undefined,
+        memberSince: profile.created_at,
+        visibility,
+        isLocalPlus: localPlus,
+        friendIds: [],
+      });
+    })();
+  }, [user, profile]);
+
+  const refreshFriends = useCallback(async () => {
+    if (!profile) {
+      setFriends([]);
+      return;
+    }
+    const list = await fetchFriendships(profile.id);
+    setFriends(list);
+  }, [profile]);
+
+  useEffect(() => {
+    refreshFriends();
+  }, [refreshFriends]);
+
   const checkIn = useCallback(
     async (courtId: string) => {
-      if (checkedInCourtId) {
-        setCourts((prev) =>
-          prev.map((c) =>
-            c.id === checkedInCourtId
-              ? { ...c, activeCount: Math.max(0, c.activeCount - 1) }
-              : c
-          )
-        );
-      }
+      if (!profile) return;
+      const result = await checkInToCourt(profile.id, courtId);
+      if (!result) return;
 
-      const court = courts.find((c) => c.id === courtId);
+      const prevCourtId = checkedInCourtId;
       setCourts((prev) =>
-        prev.map((c) =>
-          c.id === courtId ? { ...c, activeCount: c.activeCount + 1 } : c
-        )
+        prev.map((c) => {
+          if (c.id === prevCourtId && prevCourtId !== courtId) {
+            return { ...c, activeCount: Math.max(0, c.activeCount - 1) };
+          }
+          if (c.id === courtId) {
+            return { ...c, activeCount: c.activeCount + 1 };
+          }
+          return c;
+        })
       );
       setCheckedInCourtId(courtId);
       setLastVisitedCourtId(courtId);
-      await Promise.all([
-        AsyncStorage.setItem(STORAGE_KEYS.checkedInCourtId, courtId),
-        AsyncStorage.setItem(STORAGE_KEYS.lastVisitedCourtId, courtId),
-      ]);
+      await AsyncStorage.setItem(STORAGE_KEYS.lastVisitedCourtId, courtId);
 
+      const court = courts.find((c) => c.id === courtId);
       const newFeedItem: FeedItem = {
         id: `f${Date.now()}`,
         type: "checkin",
@@ -194,96 +264,80 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         AsyncStorage.setItem(STORAGE_KEYS.feed, JSON.stringify(updated));
         return updated;
       });
-
-      const updatedUser = { ...currentUser, checkIns: currentUser.checkIns + 1 };
-      setCurrentUser(updatedUser);
-      await AsyncStorage.setItem(STORAGE_KEYS.currentUser, JSON.stringify(updatedUser));
+      setCurrentUser((prev) => ({ ...prev, checkIns: prev.checkIns + 1 }));
     },
-    [checkedInCourtId, courts, currentUser]
+    [checkedInCourtId, courts, currentUser, profile]
   );
 
   const checkOut = useCallback(async () => {
-    if (!checkedInCourtId) return;
+    if (!profile || !checkedInCourtId) return;
+    const ok = await checkOutOfCourt(profile.id);
+    if (!ok) return;
     setCourts((prev) =>
       prev.map((c) =>
-        c.id === checkedInCourtId
-          ? { ...c, activeCount: Math.max(0, c.activeCount - 1) }
-          : c
+        c.id === checkedInCourtId ? { ...c, activeCount: Math.max(0, c.activeCount - 1) } : c
       )
     );
     setCheckedInCourtId(null);
-    await AsyncStorage.removeItem(STORAGE_KEYS.checkedInCourtId);
-  }, [checkedInCourtId]);
+  }, [checkedInCourtId, profile]);
 
   const visitCourt = useCallback(async (courtId: string) => {
     setLastVisitedCourtId(courtId);
     await AsyncStorage.setItem(STORAGE_KEYS.lastVisitedCourtId, courtId);
   }, []);
 
-  const addCourt = useCallback(async (court: Court) => {
-    setCourts((prev) => {
-      const updated = [...prev, court];
-      AsyncStorage.setItem(STORAGE_KEYS.courts, JSON.stringify(updated));
-      return updated;
-    });
-
-    const newFeedItem: FeedItem = {
-      id: `f${Date.now()}`,
-      type: "new_court",
-      playerId: court.addedBy ?? "unknown",
-      playerName: "YOU",
-      courtName: court.name.toUpperCase(),
-      courtId: court.id,
-      sport: court.sport,
-      message: `YOU ADDED ${court.name.toUpperCase()} TO THE MAP`,
-      timestamp: "JUST NOW",
-      hypeCount: 0,
-    };
-    setFeed((prev) => {
-      const updated = [newFeedItem, ...prev];
-      AsyncStorage.setItem(STORAGE_KEYS.feed, JSON.stringify(updated));
-      return updated;
-    });
-  }, []);
-
-  const setLocalCourt = useCallback(async (courtId: string) => {
-    const prev = localCourtId;
-    setLocalCourtId(courtId);
-    await AsyncStorage.setItem(STORAGE_KEYS.localCourtId, courtId);
-
-    setCourts((prevCourts) => {
-      const updated = prevCourts.map((c) => {
-        if (c.id === prev && prev !== courtId) {
-          const newLocalCount = Math.max(0, c.localCount - 1);
-          return {
-            ...c,
-            localCount: newLocalCount,
-            status: (newLocalCount >= 5 ? "community" : "confirmed") as CourtStatus,
-          };
-        }
-        if (c.id === courtId && prev !== courtId) {
-          const newLocalCount = c.localCount + 1;
-          return {
-            ...c,
-            localCount: newLocalCount,
-            status: (newLocalCount >= 5 ? "community" : "confirmed") as CourtStatus,
-          };
-        }
-        return c;
+  const addCourt = useCallback(
+    async (
+      court: Partial<Court> & { name: string; sport: CourtSport; latitude: number; longitude: number; verificationPhoto?: string }
+    ): Promise<Court | null> => {
+      if (!profile) return null;
+      const inserted = await insertCourtToSupabase({
+        name: court.name,
+        sport: court.sport,
+        latitude: court.latitude,
+        longitude: court.longitude,
+        addedBy: profile.id,
       });
-      AsyncStorage.setItem(STORAGE_KEYS.courts, JSON.stringify(updated));
-      return updated;
-    });
-  }, [localCourtId]);
+      if (!inserted) return null;
+
+      setCourts((prev) => [...prev, inserted]);
+
+      const newFeedItem: FeedItem = {
+        id: `f${Date.now()}`,
+        type: "new_court",
+        playerId: profile.id,
+        playerName: "YOU",
+        courtName: inserted.name.toUpperCase(),
+        courtId: inserted.id,
+        sport: inserted.sport,
+        message: `YOU ADDED ${inserted.name.toUpperCase()} TO THE MAP`,
+        timestamp: "JUST NOW",
+        hypeCount: 0,
+      };
+      setFeed((prev) => {
+        const updated = [newFeedItem, ...prev];
+        AsyncStorage.setItem(STORAGE_KEYS.feed, JSON.stringify(updated));
+        return updated;
+      });
+      return inserted;
+    },
+    [profile]
+  );
+
+  const setLocalCourt = useCallback(
+    async (courtId: string) => {
+      if (!profile) return;
+      const ok = await updateLocalCourt(profile.id, courtId);
+      if (!ok) return;
+      setCurrentUser((prev) => ({ ...prev, courtId }));
+    },
+    [profile]
+  );
 
   const setVisibility = useCallback(async (v: Visibility) => {
     setVisibilityState(v);
+    setCurrentUser((prev) => ({ ...prev, visibility: v }));
     await AsyncStorage.setItem(STORAGE_KEYS.visibility, v);
-  }, []);
-
-  const setIsLocalPlus = useCallback(async (v: boolean) => {
-    setIsLocalPlusState(v);
-    await AsyncStorage.setItem(STORAGE_KEYS.isLocalPlus, String(v));
   }, []);
 
   const setPreferredSport = useCallback(async (sport: CourtSport | null) => {
@@ -304,41 +358,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const addFriend = useCallback(async (playerId: string) => {
-    setFriendIds((prev) => {
-      if (prev.includes(playerId)) return prev;
-      const updated = [...prev, playerId];
-      AsyncStorage.setItem(STORAGE_KEYS.friendIds, JSON.stringify(updated));
-      return updated;
-    });
-    // Also update currentUser's friendIds
-    setCurrentUser((prev) => {
-      const updated = { ...prev, friendIds: [...(prev.friendIds ?? []), playerId] };
-      AsyncStorage.setItem(STORAGE_KEYS.currentUser, JSON.stringify(updated));
-      return updated;
-    });
-  }, []);
+  const addFriend = useCallback(
+    async (playerId: string) => {
+      if (!profile) return;
+      const ok = await sendFriendRequest(profile.id, playerId);
+      if (ok) await refreshFriends();
+    },
+    [profile, refreshFriends]
+  );
 
-  const removeFriend = useCallback(async (playerId: string) => {
-    setFriendIds((prev) => {
-      const updated = prev.filter((id) => id !== playerId);
-      AsyncStorage.setItem(STORAGE_KEYS.friendIds, JSON.stringify(updated));
-      return updated;
-    });
-    setCurrentUser((prev) => {
-      const updated = { ...prev, friendIds: (prev.friendIds ?? []).filter((id) => id !== playerId) };
-      AsyncStorage.setItem(STORAGE_KEYS.currentUser, JSON.stringify(updated));
-      return updated;
-    });
-  }, []);
+  const removeFriend = useCallback(
+    async (friendshipId: string) => {
+      const ok = await removeFriendship(friendshipId);
+      if (ok) await refreshFriends();
+    },
+    [refreshFriends]
+  );
 
-  const isFriend = useCallback((playerId: string) => {
-    return friendIds.includes(playerId);
-  }, [friendIds]);
-
-  const getFriendsList = useCallback(() => {
-    return SAMPLE_PLAYERS.filter((p) => friendIds.includes(p.id));
-  }, [friendIds]);
+  const isFriend = useCallback(
+    (playerId: string) => friends.some((f) => f.id === playerId && f.status === "accepted"),
+    [friends]
+  );
 
   const joinRun = useCallback(
     (runId: string, team: "A" | "B") => {
@@ -359,24 +399,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const hypeItem = useCallback((feedId: string) => {
     setFeed((prev) =>
-      prev.map((item) =>
-        item.id === feedId
-          ? { ...item, hypeCount: item.hypeCount + 1 }
-          : item
-      )
+      prev.map((item) => (item.id === feedId ? { ...item, hypeCount: item.hypeCount + 1 } : item))
     );
   }, []);
 
-  const addMatchResult = useCallback(
-    (result: MatchResult) => {
-      setMatches((prev) => {
-        const updated = [result, ...prev];
-        AsyncStorage.setItem(STORAGE_KEYS.matches, JSON.stringify(updated));
-        return updated;
-      });
-    },
-    []
-  );
+  const addMatchResult = useCallback((result: MatchResult) => {
+    setMatches((prev) => {
+      const updated = [result, ...prev];
+      AsyncStorage.setItem(STORAGE_KEYS.matches, JSON.stringify(updated));
+      return updated;
+    });
+  }, []);
 
   const recordResult = useCallback(
     (runId: string, winner: "A" | "B") => {
@@ -385,12 +418,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const isOnTeamA = run.teamA.some((p) => p?.id === currentUser.id);
       const isWin = (winner === "A" && isOnTeamA) || (winner === "B" && !isOnTeamA);
       const delta = 15;
-
-      if (isWin) {
-        recordWin(runId, delta);
-      } else {
-        recordLoss(runId, delta);
-      }
+      if (isWin) recordWin(runId, delta);
+      else recordLoss(runId, delta);
     },
     [runs, currentUser]
   );
@@ -398,14 +427,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const recordWin = useCallback(
     (runId: string, eloDelta: number) => {
       const run = runs.find((r) => r.id === runId);
-      const updatedUser = {
-        ...currentUser,
-        elo: currentUser.elo + eloDelta,
-        wins: currentUser.wins + 1,
-        tier: getEloTier(currentUser.elo + eloDelta),
-      };
-      setCurrentUser(updatedUser);
-      AsyncStorage.setItem(STORAGE_KEYS.currentUser, JSON.stringify(updatedUser));
+      setCurrentUser((prev) => ({
+        ...prev,
+        elo: prev.elo + eloDelta,
+        wins: prev.wins + 1,
+        tier: getEloTier(prev.elo + eloDelta),
+      }));
       addMatchResult({
         id: `m${Date.now()}`,
         date: new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" }).toUpperCase(),
@@ -417,20 +444,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         opposingScore: "14",
       });
     },
-    [currentUser, runs, addMatchResult]
+    [runs, addMatchResult]
   );
 
   const recordLoss = useCallback(
     (runId: string, eloDelta: number) => {
       const run = runs.find((r) => r.id === runId);
-      const updatedUser = {
-        ...currentUser,
-        elo: Math.max(0, currentUser.elo - eloDelta),
-        losses: currentUser.losses + 1,
-        tier: getEloTier(Math.max(0, currentUser.elo - eloDelta)),
-      };
-      setCurrentUser(updatedUser);
-      AsyncStorage.setItem(STORAGE_KEYS.currentUser, JSON.stringify(updatedUser));
+      setCurrentUser((prev) => ({
+        ...prev,
+        elo: Math.max(0, prev.elo - eloDelta),
+        losses: prev.losses + 1,
+        tier: getEloTier(Math.max(0, prev.elo - eloDelta)),
+      }));
       addMatchResult({
         id: `m${Date.now()}`,
         date: new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" }).toUpperCase(),
@@ -442,7 +467,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         opposingScore: "21",
       });
     },
-    [currentUser, runs, addMatchResult]
+    [runs, addMatchResult]
   );
 
   return (
@@ -458,9 +483,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         matches,
         isLocalPlus,
         visibility,
-        friendIds,
+        friends,
         preferredSport,
         preferredCourtId,
+        isSignedIn,
         checkIn,
         checkOut,
         visitCourt,
@@ -473,13 +499,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         addCourt,
         setLocalCourt,
         setVisibility,
-        setIsLocalPlus,
         setPreferredSport,
         setPreferredCourtId,
         addFriend,
         removeFriend,
         isFriend,
-        getFriendsList,
+        refreshFriends,
       }}
     >
       {children}

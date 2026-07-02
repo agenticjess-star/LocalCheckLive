@@ -1,5 +1,5 @@
 import { router, useLocalSearchParams } from "expo-router";
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   Platform,
   Pressable,
@@ -16,9 +16,17 @@ import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { RunCard } from "@/components/RunCard";
 import { StatBlock } from "@/components/StatBlock";
 import { Colors, Radius } from "@/constants/colors";
-import { SAMPLE_PLAYERS, getSportColor } from "@/constants/data";
+import { getSportColor } from "@/constants/data";
 import { Typography } from "@/constants/typography";
 import { useApp } from "@/context/AppContext";
+import { fetchRosterForCourt, type RosterEntry } from "@/services/checkInService";
+
+function avatarInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "??";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
+}
 
 // BACKEND NOTE: court detail → GET /api/v1/courts/:id
 // Roster (live) → GET /api/v1/courts/:id/roster
@@ -38,6 +46,19 @@ export default function CourtProfileScreen() {
   const isCheckedIn = checkedInCourtId === id;
   const isMyLocal = localCourtId === id;
 
+  const [roster, setRoster] = useState<RosterEntry[]>([]);
+
+  useEffect(() => {
+    if (!id) return;
+    let cancelled = false;
+    fetchRosterForCourt(id).then((r) => {
+      if (!cancelled) setRoster(r);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, isCheckedIn]);
+
   if (!court) {
     return (
       <View style={styles.notFound}>
@@ -48,10 +69,6 @@ export default function CourtProfileScreen() {
   }
 
   const sportColor = getSportColor(court.sport);
-  const activePlayers = SAMPLE_PLAYERS.filter((p) => p.courtId === court.id).slice(
-    0,
-    court.activeCount
-  );
   const occupancyPct = Math.round((court.activeCount / court.maxCapacity) * 100);
 
   const courtDetails: { label: string; value: string }[] = [
@@ -119,19 +136,23 @@ export default function CourtProfileScreen() {
         {/* ── Live Roster ── */}
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>LIVE ROSTER</Text>
-          {activePlayers.length === 0 ? (
+          {roster.length === 0 ? (
             <Text style={styles.emptyText}>NO PLAYERS CHECKED IN YET</Text>
           ) : (
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               <View style={styles.rosterRow}>
-                {activePlayers.map((player) => (
-                  <View key={player.id} style={styles.rosterItem}>
-                    <PlayerAvatar initials={player.avatar} size={44} />
+                {roster.map((player) => (
+                  <Pressable
+                    key={player.userId}
+                    style={styles.rosterItem}
+                    onPress={() => router.push(`/player/${player.userId}`)}
+                  >
+                    <PlayerAvatar initials={avatarInitials(player.displayName)} size={44} />
                     <Text style={styles.rosterName}>
-                      {player.name.split(" ")[0].toUpperCase()}
+                      {player.displayName.split(" ")[0].toUpperCase()}
                     </Text>
-                    <Text style={styles.rosterElo}>{player.elo}</Text>
-                  </View>
+                    <Text style={styles.rosterElo}>{player.eloRating}</Text>
+                  </Pressable>
                 ))}
               </View>
             </ScrollView>

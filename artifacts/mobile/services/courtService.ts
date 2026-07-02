@@ -108,6 +108,49 @@ function mapRow(row: SupabaseCourtRow): Court {
  * `courts_with_stats` is a security-definer view that is readable anonymously,
  * so logged-out users still see the map. See docs/PROJECT_STATE.md (§4).
  */
+export interface NewCourtInput {
+  name: string;
+  sport: CourtSport;
+  latitude: number;
+  longitude: number;
+  addedBy: string;
+  imageUrl?: string | null;
+}
+
+/**
+ * Inserts a new court into the live `courts` table. RLS requires an
+ * authenticated user and `added_by = auth.uid()`. Returns the inserted
+ * court's Supabase id on success, or null on failure (RLS rejection,
+ * network error, etc.) so the caller can show a real error instead of
+ * silently faking success.
+ */
+export async function insertCourtToSupabase(input: NewCourtInput): Promise<Court | null> {
+  try {
+    const { data, error } = await supabase
+      .from("courts")
+      .insert({
+        name: input.name,
+        address: "",
+        latitude: input.latitude,
+        longitude: input.longitude,
+        sport_type: input.sport.toLowerCase(),
+        added_by: input.addedBy,
+        image_url: input.imageUrl ?? null,
+      })
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      if (__DEV__) console.warn("[courtService] insertCourt failed:", error?.message);
+      return null;
+    }
+    return mapRow(data as SupabaseCourtRow);
+  } catch (err) {
+    if (__DEV__) console.warn("[courtService] Unexpected insertCourt error:", err);
+    return null;
+  }
+}
+
 export async function fetchCourtsFromSupabase(): Promise<Court[] | null> {
   try {
     let { data, error } = await supabase
