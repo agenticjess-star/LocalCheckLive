@@ -1,7 +1,8 @@
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -14,72 +15,53 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { Colors, Radius } from "@/constants/colors";
-import {
-  CourtSport,
-  getSportColor,
-  getTierColor,
-  SAMPLE_PLAYERS,
-} from "@/constants/data";
+import { getEloTier, getSportColor, getTierColor } from "@/constants/data";
 import { Typography } from "@/constants/typography";
 import { useApp } from "@/context/AppContext";
+import { logGame } from "@/services/gameService";
+import { searchProfiles, type ProfileSearchResult } from "@/services/friendService";
+import { fetchLeaderboard, type LeaderboardEntry } from "@/services/profileService";
 
-// BACKEND NOTE:
-// Leaderboard → GET /api/v1/leaderboard?sport=&scope=global|local|regional
-// Log game → POST /api/v1/matches { courtId, opponentId, score, sport }
+type OpponentOption = {
+  id: string;
+  displayName: string;
+  eloRating: number;
+  isFriend: boolean;
+};
 
 type Tab = "LEADERBOARD" | "LOG GAME";
-type Scope = "GLOBAL" | "REGIONAL" | "LOCAL";
-const SPORT_TABS: (CourtSport | "ALL")[] = ["ALL", "BASKETBALL", "PICKLEBALL"];
+type Scope = "GLOBAL" | "LOCAL";
 
 export default function CompeteScreen() {
-  const {
-    courts,
-    localCourtId,
-    currentUser,
-    isLocalPlus,
-    visibility,
-    preferredSport,
-    preferredCourtId,
-  } = useApp();
+  const { courts, localCourtId, currentUser, isLocalPlus, visibility } = useApp();
   const { top, bottom } = useSafeAreaInsets();
   const topPad = Platform.OS === "web" ? 67 : top;
 
   const [tab, setTab] = useState<Tab>("LEADERBOARD");
   const [scope, setScope] = useState<Scope>("LOCAL");
-  const [sportFilter, setSportFilter] = useState<CourtSport | "ALL">(
-    preferredSport ?? "ALL"
-  );
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [leaderboardLoading, setLeaderboardLoading] = useState(true);
 
   const localCourt = localCourtId ? courts.find((c) => c.id === localCourtId) ?? null : null;
 
-  const leaderboardPlayers = SAMPLE_PLAYERS.filter((p) => {
-    const sportMatch = sportFilter === "ALL" || p.sport === sportFilter;
-    const scopeMatch =
-      scope === "GLOBAL"
-        ? true
-        : scope === "LOCAL"
-        ? localCourtId
-          ? p.courtId === localCourtId
-          : true
-        : true; // regional - same as all for now
-    const isVisible = p.visibility === "public" && p.isLocalPlus;
-    return sportMatch && scopeMatch && isVisible;
-  }).sort((a, b) => b.elo - a.elo);
+  useEffect(() => {
+    let cancelled = false;
+    setLeaderboardLoading(true);
+    fetchLeaderboard({ localCourtId: scope === "LOCAL" ? localCourtId : null }).then(
+      (entries) => {
+        if (!cancelled) {
+          setLeaderboard(entries);
+          setLeaderboardLoading(false);
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [scope, localCourtId]);
 
-  const allPlayersFiltered = SAMPLE_PLAYERS.filter((p) => {
-    const sportMatch = sportFilter === "ALL" || p.sport === sportFilter;
-    const scopeMatch =
-      scope === "GLOBAL"
-        ? true
-        : scope === "LOCAL"
-        ? localCourtId
-          ? p.courtId === localCourtId
-          : true
-        : true;
-    return sportMatch && scopeMatch;
-  }).sort((a, b) => b.elo - a.elo);
-
-  const myRank = allPlayersFiltered.findIndex((p) => p.name === currentUser.name) + 1;
+  const rankedPlayers = [...leaderboard].sort((a, b) => b.eloRating - a.eloRating);
+  const myRank = rankedPlayers.findIndex((p) => p.id === currentUser.id) + 1;
   const amIVisible = visibility === "public" && isLocalPlus;
   const showMyRank = myRank > 0 && amIVisible;
 
@@ -95,8 +77,6 @@ export default function CompeteScreen() {
               ? localCourt.name.toUpperCase()
               : scope === "LOCAL"
               ? "LOCAL RANKINGS"
-              : scope === "REGIONAL"
-              ? "REGIONAL RANKINGS"
               : "GLOBAL RANKINGS"}
           </Text>
         </View>
@@ -127,14 +107,12 @@ export default function CompeteScreen() {
 
       {tab === "LEADERBOARD" ? (
         <LeaderboardView
-          players={leaderboardPlayers}
-          allPlayers={allPlayersFiltered}
+          players={rankedPlayers}
+          loading={leaderboardLoading}
           myRank={myRank}
           showMyRank={showMyRank}
           scope={scope}
           setScope={setScope}
-          sportFilter={sportFilter}
-          setSportFilter={setSportFilter}
           localCourt={localCourt}
           bottom={bottom}
         />
@@ -143,8 +121,6 @@ export default function CompeteScreen() {
           currentUser={currentUser}
           courts={courts}
           bottom={bottom}
-          preferredSport={preferredSport}
-          preferredCourtId={preferredCourtId}
           localCourtId={localCourtId}
         />
       )}
@@ -156,25 +132,21 @@ export default function CompeteScreen() {
 
 function LeaderboardView({
   players,
-  allPlayers,
+  loading,
   myRank,
   showMyRank,
   scope,
   setScope,
-  sportFilter,
-  setSportFilter,
   localCourt,
   bottom,
 }: {
-  players: ReturnType<typeof SAMPLE_PLAYERS.filter>;
-  allPlayers: ReturnType<typeof SAMPLE_PLAYERS.filter>;
+  players: LeaderboardEntry[];
+  loading: boolean;
   myRank: number;
   showMyRank: boolean;
   scope: Scope;
   setScope: (s: Scope) => void;
-  sportFilter: CourtSport | "ALL";
-  setSportFilter: (f: CourtSport | "ALL") => void;
-  localCourt: ReturnType<typeof Array.prototype.find> | null;
+  localCourt: ReturnType<typeof useApp>["courts"][number] | null;
   bottom: number;
 }) {
   const router = useRouter();
@@ -187,10 +159,10 @@ function LeaderboardView({
         paddingBottom: Platform.OS === "web" ? 84 : bottom + 100,
       }}
     >
-      {/* Scope + sport filters */}
+      {/* Scope filter */}
       <View style={styles.filtersRow}>
         <View style={styles.scopeToggle}>
-          {(["LOCAL", "REGIONAL", "GLOBAL"] as Scope[]).map((s) => (
+          {(["LOCAL", "GLOBAL"] as Scope[]).map((s) => (
             <Pressable
               key={s}
               style={[styles.scopeBtn, scope === s && styles.scopeBtnActive]}
@@ -202,28 +174,6 @@ function LeaderboardView({
             </Pressable>
           ))}
         </View>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.sportPills}
-        >
-          {SPORT_TABS.map((sp) => (
-            <Pressable
-              key={sp}
-              style={[styles.sportPill, sportFilter === sp && styles.sportPillActive]}
-              onPress={() => setSportFilter(sp)}
-            >
-              <Text
-                style={[
-                  styles.sportPillText,
-                  sportFilter === sp && styles.sportPillTextActive,
-                ]}
-              >
-                {sp === "ALL" ? "All" : sp === "BASKETBALL" ? "BB" : "PB"}
-              </Text>
-            </Pressable>
-          ))}
-        </ScrollView>
       </View>
 
       {/* Scope label */}
@@ -239,16 +189,28 @@ function LeaderboardView({
         </View>
       )}
 
-      {players.length === 0 ? (
+      {loading ? (
+        <View style={styles.emptyState}>
+          <ActivityIndicator color={Colors.accent} />
+        </View>
+      ) : players.length === 0 ? (
         <View style={styles.emptyState}>
           <Text style={styles.emptyText}>NO PLAYERS FOR THIS FILTER</Text>
         </View>
       ) : (
         <>
           {players.map((player, index) => {
-            const tierColor = getTierColor(player.tier);
+            const tier = getEloTier(player.eloRating);
+            const tierColor = getTierColor(tier);
             const isTop3 = index < 3;
-            const sportColor = player.sport ? getSportColor(player.sport) : Colors.muted;
+            const initials = player.displayName
+              .trim()
+              .split(/\s+/)
+              .filter(Boolean)
+              .slice(0, 2)
+              .map((p) => p[0])
+              .join("")
+              .toUpperCase();
             return (
               <Pressable
                 key={player.id}
@@ -258,10 +220,12 @@ function LeaderboardView({
                 <Text style={[styles.rank, isTop3 && styles.rankTop]}>
                   {index + 1}
                 </Text>
-                <PlayerAvatar initials={player.avatar} size={36} accent={index === 0} />
+                <PlayerAvatar initials={initials} size={36} accent={index === 0} />
                 <View style={styles.playerInfo}>
                   <View style={styles.playerNameRow}>
-                    <Text style={styles.playerName} numberOfLines={1}>{player.name.toUpperCase()}</Text>
+                    <Text style={styles.playerName} numberOfLines={1}>
+                      {player.displayName.toUpperCase()}
+                    </Text>
                     {isFriend(player.id) && (
                       <View style={styles.leaderFriendBadge}>
                         <Text style={styles.leaderFriendBadgeText}>FRIEND</Text>
@@ -269,13 +233,8 @@ function LeaderboardView({
                     )}
                   </View>
                   <View style={styles.playerBadges}>
-                    {player.sport && (
-                      <Text style={[styles.sportText, { color: sportColor }]}>
-                        {player.sport === "BASKETBALL" ? "BB" : "PB"}
-                      </Text>
-                    )}
                     <Text style={[styles.tierText, { color: tierColor }]}>
-                      {player.tier}
+                      {tier}
                     </Text>
                     <Text style={styles.wlText}>
                       {player.wins}W · {player.losses}L
@@ -283,7 +242,7 @@ function LeaderboardView({
                   </View>
                 </View>
                 <View style={styles.eloBlock}>
-                  <Text style={styles.eloVal}>{player.elo}</Text>
+                  <Text style={styles.eloVal}>{player.eloRating}</Text>
                   <Text style={styles.eloLbl}>ELO</Text>
                 </View>
               </Pressable>
@@ -309,7 +268,6 @@ function LeaderboardView({
 // ─── Log Game ────────────────────────────────────────────────────────────────
 
 type GameLog = {
-  sport: CourtSport | "";
   myScore: string;
   theirScore: string;
   opponentName: string;
@@ -322,25 +280,18 @@ function LogGameView({
   currentUser,
   courts,
   bottom,
-  preferredSport,
-  preferredCourtId,
   localCourtId,
 }: {
   currentUser: ReturnType<typeof useApp>["currentUser"];
   courts: ReturnType<typeof useApp>["courts"];
   bottom: number;
-  preferredSport: CourtSport | null;
-  preferredCourtId: string | null;
   localCourtId: string | null;
 }) {
-  const { isFriend, getFriendsList } = useApp();
+  const { friends } = useApp();
 
-  // Default court: preferredCourtId > localCourtId > empty
-  const defaultCourtId = preferredCourtId ?? localCourtId ?? "";
-  const defaultSport = preferredSport ?? "";
+  const defaultCourtId = localCourtId ?? "";
 
   const [form, setForm] = useState<GameLog>({
-    sport: defaultSport,
     myScore: "",
     theirScore: "",
     opponentName: "",
@@ -349,8 +300,12 @@ function LogGameView({
     note: "",
   });
   const [submitted, setSubmitted] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [showOpponentPicker, setShowOpponentPicker] = useState(false);
   const [opponentQuery, setOpponentQuery] = useState("");
+  const [discoveredOpponents, setDiscoveredOpponents] = useState<ProfileSearchResult[]>([]);
+
+  const selectedCourt = courts.find((c) => c.id === form.courtId) ?? null;
 
   const isWin =
     form.myScore !== "" &&
@@ -362,14 +317,43 @@ function LogGameView({
     Number(form.myScore) < Number(form.theirScore);
 
   const canSubmit =
-    form.sport !== "" && form.myScore !== "" && form.theirScore !== "";
+    form.courtId !== "" &&
+    form.myScore !== "" &&
+    form.theirScore !== "" &&
+    !submitting;
 
-  const handleSubmit = () => {
-    if (!canSubmit) return;
+  useEffect(() => {
+    if (!showOpponentPicker || !currentUser.id || currentUser.id === "guest") return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const results = await searchProfiles(opponentQuery, currentUser.id);
+      if (!cancelled) setDiscoveredOpponents(results);
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [showOpponentPicker, opponentQuery, currentUser.id]);
+
+  const handleSubmit = async () => {
+    if (!canSubmit || !currentUser.id || currentUser.id === "guest") return;
+    setSubmitting(true);
+    const myScore = Number(form.myScore);
+    const theirScore = Number(form.theirScore);
+    const ok = await logGame({
+      courtId: form.courtId,
+      createdBy: currentUser.id,
+      scoreA: myScore,
+      scoreB: theirScore,
+      winnerSide: myScore >= theirScore ? "a" : "b",
+      notes: form.note.trim() || null,
+      opponentId: form.opponentId || null,
+    });
+    setSubmitting(false);
+    if (!ok) return;
     setSubmitted(true);
     setTimeout(() => setSubmitted(false), 3000);
     setForm({
-      sport: defaultSport,
       myScore: "",
       theirScore: "",
       opponentName: "",
@@ -379,22 +363,31 @@ function LogGameView({
     });
   };
 
-  // Opponent typeahead
-  const friends = getFriendsList();
-  const otherPlayers = SAMPLE_PLAYERS.filter(
-    (p) => p.id !== currentUser.id && !isFriend(p.id)
-  );
+  // Opponent typeahead: friends first, then discovered profiles
   const query = opponentQuery.toLowerCase().trim();
+  const acceptedFriends = friends.filter((f) => f.status === "accepted");
   const matchedFriends = query
-    ? friends.filter((p) => p.name.toLowerCase().includes(query))
-    : friends;
-  const matchedOthers = query
-    ? otherPlayers.filter((p) => p.name.toLowerCase().includes(query))
-    : otherPlayers.slice(0, 5);
-  const opponentSuggestions = [...matchedFriends, ...matchedOthers].slice(0, 10);
+    ? acceptedFriends.filter((p) => p.displayName.toLowerCase().includes(query))
+    : acceptedFriends;
+  const friendIds = new Set(acceptedFriends.map((f) => f.id));
+  const matchedOthers = discoveredOpponents.filter((p) => !friendIds.has(p.id));
+  const opponentSuggestions: OpponentOption[] = [
+    ...matchedFriends.map((f) => ({
+      id: f.id,
+      displayName: f.displayName,
+      eloRating: f.eloRating,
+      isFriend: true,
+    })),
+    ...matchedOthers.map((p) => ({
+      id: p.id,
+      displayName: p.displayName,
+      eloRating: p.eloRating,
+      isFriend: false,
+    })),
+  ].slice(0, 10);
 
-  const handleSelectOpponent = (player: (typeof SAMPLE_PLAYERS)[0]) => {
-    setForm((f) => ({ ...f, opponentName: player.name, opponentId: player.id }));
+  const handleSelectOpponent = (player: OpponentOption) => {
+    setForm((f) => ({ ...f, opponentName: player.displayName, opponentId: player.id }));
     setOpponentQuery("");
     setShowOpponentPicker(false);
   };
@@ -442,34 +435,22 @@ function LogGameView({
         </ScrollView>
       </View>
 
-      {/* Sport */}
-      <View style={styles.fieldGroup}>
-        <Text style={styles.fieldLabel}>SPORT</Text>
-        <View style={styles.sportGrid}>
-          {(["BASKETBALL", "PICKLEBALL"] as CourtSport[]).map((s) => (
-            <Pressable
-              key={s}
-              style={[styles.sportOption, form.sport === s && styles.sportOptionActive]}
-              onPress={() => setForm((f) => ({ ...f, sport: s }))}
-            >
+      {/* Sport (derived from selected court) */}
+      {selectedCourt && (
+        <View style={styles.fieldGroup}>
+          <Text style={styles.fieldLabel}>SPORT</Text>
+          <View style={styles.sportGrid}>
+            <View style={[styles.sportOption, styles.sportOptionActive]}>
               <View
-                style={[
-                  styles.sportOptionDot,
-                  { backgroundColor: getSportColor(s) },
-                ]}
+                style={[styles.sportOptionDot, { backgroundColor: getSportColor(selectedCourt.sport) }]}
               />
-              <Text
-                style={[
-                  styles.sportOptionText,
-                  form.sport === s && styles.sportOptionTextActive,
-                ]}
-              >
-                {s}
+              <Text style={[styles.sportOptionText, styles.sportOptionTextActive]}>
+                {selectedCourt.sport}
               </Text>
-            </Pressable>
-          ))}
+            </View>
+          </View>
         </View>
-      </View>
+      )}
 
       {/* Opponent */}
       <View style={styles.fieldGroup}>
@@ -510,29 +491,40 @@ function LogGameView({
               />
             </View>
 
-            {friends.length > 0 && !query && (
+            {matchedFriends.length > 0 && !query && (
               <Text style={styles.opponentSection}>YOUR FRIENDS</Text>
             )}
-            {opponentSuggestions.map((p) => (
-              <Pressable
-                key={p.id}
-                style={styles.opponentOption}
-                onPress={() => handleSelectOpponent(p)}
-              >
-                <PlayerAvatar initials={p.avatar} size={28} />
-                <View style={styles.opponentOptionInfo}>
-                  <Text style={styles.opponentOptionName}>{p.name.toUpperCase()}</Text>
-                  <Text style={styles.opponentOptionMeta}>
-                    {p.tier} · {p.elo} ELO
-                  </Text>
-                </View>
-                {isFriend(p.id) && (
-                  <View style={styles.opponentFriendBadge}>
-                    <Text style={styles.opponentFriendBadgeText}>FRIEND</Text>
+            {opponentSuggestions.map((p) => {
+              const initials = p.displayName
+                .trim()
+                .split(/\s+/)
+                .filter(Boolean)
+                .slice(0, 2)
+                .map((part) => part[0])
+                .join("")
+                .toUpperCase();
+              const tier = getEloTier(p.eloRating);
+              return (
+                <Pressable
+                  key={p.id}
+                  style={styles.opponentOption}
+                  onPress={() => handleSelectOpponent(p)}
+                >
+                  <PlayerAvatar initials={initials} size={28} />
+                  <View style={styles.opponentOptionInfo}>
+                    <Text style={styles.opponentOptionName}>{p.displayName.toUpperCase()}</Text>
+                    <Text style={styles.opponentOptionMeta}>
+                      {tier} · {p.eloRating} ELO
+                    </Text>
                   </View>
-                )}
-              </Pressable>
-            ))}
+                  {p.isFriend && (
+                    <View style={styles.opponentFriendBadge}>
+                      <Text style={styles.opponentFriendBadgeText}>FRIEND</Text>
+                    </View>
+                  )}
+                </Pressable>
+              );
+            })}
 
             {opponentSuggestions.length === 0 && query.length > 0 && (
               <Text style={styles.opponentEmpty}>No players found</Text>

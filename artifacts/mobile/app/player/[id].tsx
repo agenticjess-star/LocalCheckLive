@@ -1,7 +1,8 @@
 import { Ionicons } from "@expo/vector-icons";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -14,30 +15,20 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { Colors } from "@/constants/colors";
-import {
-  getTierColor,
-  MatchResult,
-  Player,
-  SAMPLE_MATCHES,
-  SAMPLE_PLAYERS,
-} from "@/constants/data";
+import { getEloTier, getTierColor } from "@/constants/data";
 import { Typography } from "@/constants/typography";
 import { useApp } from "@/context/AppContext";
+import { fetchHeadToHead, type HeadToHeadStats } from "@/services/gameService";
+import { fetchProfileById, type ProfileDetail } from "@/services/profileService";
 
-function getHeadToHeadStats(user: Player, opponent: Player, allMatches: MatchResult[]) {
-  // In a real app, matches would include opponent IDs. We simulate by
-  // checking if the match is against this opponent (using date heuristics for demo)
-  const opponentMatches = allMatches.filter((m) => {
-    // Mock: every 3rd match is against this opponent for demo
-    return Math.random() > 0.5;
-  });
-  // For real implementation, we would filter by opponentId in MatchResult
-  const wins = opponentMatches.filter((m) => m.result === "WIN").length;
-  const losses = opponentMatches.filter((m) => m.result === "LOSS").length;
-  const total = wins + losses;
-  const winRate = total > 0 ? Math.round((wins / total) * 100) : 0;
-  return { wins, losses, total, winRate, matches: opponentMatches };
+function avatarInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "??";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
 }
+
+const EMPTY_H2H: HeadToHeadStats = { wins: 0, losses: 0, total: 0, winRate: 0, matches: [] };
 
 function UpgradeModal({ visible, onClose }: { visible: boolean; onClose: () => void }) {
   return (
@@ -81,13 +72,49 @@ function UpgradeModal({ visible, onClose }: { visible: boolean; onClose: () => v
 export default function PlayerProfileScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
-  const { currentUser, isLocalPlus, isFriend, addFriend, removeFriend, matches } = useApp();
+  const { currentUser, isLocalPlus, isFriend, addFriend, removeFriend, friends } = useApp();
   const { top, bottom } = useSafeAreaInsets();
   const topPad = Platform.OS === "web" ? 67 : top;
 
   const [showUpgrade, setShowUpgrade] = useState(false);
+  const [player, setPlayer] = useState<ProfileDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [h2h, setH2h] = useState<HeadToHeadStats>(EMPTY_H2H);
 
-  const player = SAMPLE_PLAYERS.find((p) => p.id === id);
+  useEffect(() => {
+    if (!id) return;
+    let cancelled = false;
+    setLoading(true);
+    fetchProfileById(id).then((p) => {
+      if (!cancelled) {
+        setPlayer(p);
+        setLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [id]);
+
+  useEffect(() => {
+    if (!id || !isLocalPlus || !currentUser.id || currentUser.id === "guest") return;
+    let cancelled = false;
+    fetchHeadToHead(currentUser.id, id).then((stats) => {
+      if (!cancelled) setH2h(stats);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, isLocalPlus, currentUser.id]);
+
+  if (loading) {
+    return (
+      <View style={[styles.container, styles.centerFill, { paddingTop: topPad + 20 }]}>
+        <ActivityIndicator color={Colors.accent} />
+      </View>
+    );
+  }
+
   if (!player) {
     return (
       <View style={[styles.container, { paddingTop: topPad + 20 }]}>
@@ -96,18 +123,18 @@ export default function PlayerProfileScreen() {
     );
   }
 
+  const friendMatch = friends.find((f) => f.id === player.id);
   const isFriendStatus = isFriend(player.id);
-  const tierColor = getTierColor(player.tier);
+  const tier = getEloTier(player.eloRating);
+  const tierColor = getTierColor(tier);
   const total = player.wins + player.losses;
   const winRate = total > 0 ? Math.round((player.wins / total) * 100) : 0;
-
-  // Head-to-head stats
-  const h2h = getHeadToHeadStats(currentUser, player, matches);
+  const avatar = avatarInitials(player.displayName);
 
   const handleToggleFriend = () => {
-    if (isFriendStatus) {
-      removeFriend(player.id);
-    } else {
+    if (isFriendStatus && friendMatch) {
+      removeFriend(friendMatch.friendshipId);
+    } else if (!isFriendStatus) {
       addFriend(player.id);
     }
   };
@@ -140,13 +167,13 @@ export default function PlayerProfileScreen() {
       >
         {/* Profile Hero */}
         <View style={styles.hero}>
-          <PlayerAvatar initials={player.avatar} size={72} />
-          <Text style={styles.playerName}>{player.name.toUpperCase()}</Text>
+          <PlayerAvatar initials={avatar} size={72} />
+          <Text style={styles.playerName}>{player.displayName.toUpperCase()}</Text>
           <View style={styles.tierPill}>
             <View style={[styles.tierDot, { backgroundColor: tierColor }]} />
-            <Text style={[styles.tierLabel, { color: tierColor }]}>{player.tier}</Text>
+            <Text style={[styles.tierLabel, { color: tierColor }]}>{tier}</Text>
           </View>
-          <Text style={styles.eloText}>{player.elo} ELO</Text>
+          <Text style={styles.eloText}>{player.eloRating} ELO</Text>
           {isFriendStatus && (
             <View style={styles.friendBadge}>
               <Ionicons name="people" size={12} color={Colors.win} />
@@ -173,15 +200,11 @@ export default function PlayerProfileScreen() {
 
         <View style={styles.statsGrid}>
           <View style={styles.statCell}>
-            <Text style={styles.statVal}>{player.checkIns}</Text>
-            <Text style={styles.statLbl}>CHECK-INS</Text>
-          </View>
-          <View style={[styles.statCell, styles.statCellBorder]}>
             <Text style={styles.statVal}>{total}</Text>
             <Text style={styles.statLbl}>GAMES</Text>
           </View>
-          <View style={styles.statCell}>
-            <Text style={[styles.statVal, { color: tierColor }]}>{player.tier}</Text>
+          <View style={[styles.statCell, styles.statCellBorder]}>
+            <Text style={[styles.statVal, { color: tierColor }]}>{tier}</Text>
             <Text style={styles.statLbl}>TIER</Text>
           </View>
         </View>
@@ -218,7 +241,7 @@ export default function PlayerProfileScreen() {
                 </View>
               </View>
 
-              {h2h.matches.length > 0 && (
+              {h2h.matches.length > 0 ? (
                 <>
                   <View style={styles.divider} />
                   <Text style={styles.subSectionTitle}>GAMES TOGETHER</Text>
@@ -227,31 +250,35 @@ export default function PlayerProfileScreen() {
                       <View
                         style={[
                           styles.h2hMatchBar,
-                          { backgroundColor: m.result === "WIN" ? Colors.win : Colors.loss },
+                          { backgroundColor: m.won ? Colors.win : Colors.loss },
                         ]}
                       />
                       <View style={styles.h2hMatchContent}>
-                        <Text style={styles.h2hMatchCourt}>{m.courtName}</Text>
+                        <Text style={styles.h2hMatchCourt}>
+                          {new Date(m.playedAt).toLocaleDateString("en-US", {
+                            month: "short",
+                            day: "numeric",
+                          })}
+                        </Text>
                         <Text style={styles.h2hMatchMeta}>
-                          {m.date} · {m.sport}
+                          {m.scoreA} — {m.scoreB}
                         </Text>
                       </View>
                       <View style={styles.h2hMatchResult}>
                         <Text
                           style={[
                             styles.h2hMatchResultText,
-                            { color: m.result === "WIN" ? Colors.win : Colors.loss },
+                            { color: m.won ? Colors.win : Colors.loss },
                           ]}
                         >
-                          {m.result}
-                        </Text>
-                        <Text style={styles.h2hMatchScore}>
-                          {m.teamScore} — {m.opposingScore}
+                          {m.won ? "WIN" : "LOSS"}
                         </Text>
                       </View>
                     </View>
                   ))}
                 </>
+              ) : (
+                <Text style={styles.emptyH2h}>No shared games logged yet.</Text>
               )}
             </>
           ) : (
@@ -293,6 +320,7 @@ export default function PlayerProfileScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background },
+  centerFill: { justifyContent: "center", alignItems: "center" },
 
   // Header
   header: {
@@ -433,6 +461,12 @@ const styles = StyleSheet.create({
     textTransform: "uppercase" as const,
     marginBottom: 10,
   },
+  emptyH2h: {
+    fontFamily: Typography.bodyMedium,
+    fontSize: 12,
+    color: Colors.muted,
+    marginTop: 14,
+  },
 
   // H2H Grid
   h2hGrid: {
@@ -514,12 +548,6 @@ const styles = StyleSheet.create({
     fontFamily: Typography.heading,
     fontSize: 12,
     letterSpacing: 1,
-  },
-  h2hMatchScore: {
-    fontFamily: Typography.bodyMedium,
-    fontSize: 10,
-    color: Colors.muted,
-    marginTop: 2,
   },
 
   // Action Buttons
