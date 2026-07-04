@@ -42,7 +42,7 @@ export default function AuthScreen() {
     if (error) {
       setErrorMsg(error);
     } else {
-      router.back();
+      router.replace("/(tabs)");
     }
   }
 
@@ -71,8 +71,8 @@ export default function AuthScreen() {
     setBusy(false);
     if (error) {
       setErrorMsg(error);
-    } else if (!error) {
-      router.back();
+    } else {
+      router.replace("/(tabs)");
     }
   }
 
@@ -102,13 +102,6 @@ export default function AuthScreen() {
         ]}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Header */}
-        <View style={styles.headerRow}>
-          <Pressable onPress={() => router.back()} hitSlop={12} style={styles.backBtn}>
-            <Text style={styles.backText}>← BACK</Text>
-          </Pressable>
-        </View>
-
         <Text style={styles.title}>LOCALCHECK</Text>
         <Text style={styles.subtitle}>ACCOUNT</Text>
 
@@ -205,16 +198,6 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     backgroundColor: Colors.background,
     paddingHorizontal: 24,
-  },
-  headerRow: {
-    marginBottom: 32,
-  },
-  backBtn: {},
-  backText: {
-    fontFamily: Typography.bodyMedium,
-    fontSize: 11,
-    color: Colors.muted,
-    letterSpacing: 2,
   },
   title: {
     fontFamily: Typography.heading,
